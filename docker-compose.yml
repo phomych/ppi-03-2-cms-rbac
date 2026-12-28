@@ -1,0 +1,67 @@
+name: cms-rbac
+
+services:
+  app:
+    build:
+      context: .
+      target: production
+    init: true
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgres://cms_app:${APP_DB_PASSWORD:?задайте APP_DB_PASSWORD у .env}@postgres:5432/cms
+      JWT_SECRET: ${JWT_SECRET:?задайте JWT_SECRET у .env}
+      # Потрібні лише для першого запуску, потім пароль можна прибрати з .env
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cms
+      POSTGRES_USER: cms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD у .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?задайте APP_DB_PASSWORD у .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/1-init.sql:ro
+      - ./db/app-role.sql:/docker-entrypoint-initdb.d/2-app-role.sql:ro
+    healthcheck: &db-healthcheck
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  # Тести з окремою базою в пам'яті: docker compose run --build --rm test
+  test:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment:
+      DATABASE_URL: postgres://cms_test:test@postgres-test:5432/cms_test
+      JWT_SECRET: secret-only-for-tests-0123456789abcdef
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+
+  postgres-test:
+    profiles: [test]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cms_test
+      POSTGRES_USER: cms_test
+      POSTGRES_PASSWORD: test
+    tmpfs: /var/lib/postgresql/data
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck: *db-healthcheck
+
+volumes:
+  pgdata:
