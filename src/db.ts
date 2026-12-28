@@ -37,6 +37,24 @@ export async function findUserById(id: string): Promise<UserRow | undefined> {
   return rows[0];
 }
 
+export interface ArticleRow {
+  id: string;
+  authorId: string;
+  title: string;
+  content: string;
+  status: "draft" | "published";
+  createdAt: Date;
+  updatedAt: Date;
+  publishedAt: Date | null;
+}
+
+export const ARTICLE_COLUMNS = `
+  id, author_id AS "authorId", title, content, status,
+  created_at AS "createdAt", updated_at AS "updatedAt", published_at AS "publishedAt"
+`;
+
+export const ARTICLE_BY_ID = `SELECT ${ARTICLE_COLUMNS} FROM articles WHERE id = $1`;
+
 export async function transaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   let broken = false;

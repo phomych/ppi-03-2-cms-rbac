@@ -3,3 +3,6 @@
 CREATE ROLE cms_app LOGIN PASSWORD :'app_password';
 GRANT SELECT, INSERT, UPDATE ON users TO cms_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON refresh_tokens TO cms_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON articles TO cms_app;
+-- Журнал лише доповнюється: застосунок не може змінити чи стерти записи.
+GRANT SELECT, INSERT ON audit_log TO cms_app;

@@ -1,16 +1,12 @@
 import express from "express";
-import type { ErrorRequestHandler, Request, RequestHandler, Response } from "express";
+import type { ErrorRequestHandler, Request, Response } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
-import {
-  changePassword,
-  hashPassword,
-  login,
-  logout,
-  rotateRefreshToken,
-  verifyAccessToken,
-} from "./auth.ts";
-import { findUserById, pool, toPublicUser, USER_COLUMNS } from "./db.ts";
+import { articlesRouter } from "./articles.ts";
+import { listAudit, recordDenial } from "./audit.ts";
+import { changePassword, hashPassword, login, logout, rotateRefreshToken } from "./auth.ts";
+import { pool, toPublicUser, USER_COLUMNS } from "./db.ts";
 import type { UserRow } from "./db.ts";
+import { authenticate, authorize, currentUser } from "./rbac.ts";
 import {
   HttpError,
   parseChangePassword,
@@ -23,25 +19,6 @@ import {
   parseUserId,
 } from "./validation.ts";
 
-function currentUser(res: Response): UserRow {
-  return res.locals.user as UserRow;
-}
-
-const requireAuth: RequestHandler = async (req, res, next) => {
-  const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
-  const userId = token ? verifyAccessToken(token) : null;
-  // Користувача й роль беремо з БД, щоб зміна ролі діяла одразу.
-  const user = userId ? await findUserById(userId) : undefined;
-  if (!user) throw new HttpError(401, "Потрібна авторизація");
-  res.locals.user = user;
-  next();
-};
-
-const requireAdmin: RequestHandler = (_req, res, next) => {
-  if (currentUser(res).role !== "admin") throw new HttpError(403, "Недостатньо прав");
-  next();
-};
-
 function limitAttempts(limit: number, message: string, key?: (req: Request, res: Response) => string) {
   return rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -53,12 +30,16 @@ function limitAttempts(limit: number, message: string, key?: (req: Request, res:
   });
 }
 
-const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
+const errorHandler: ErrorRequestHandler = async (error, req, res, next) => {
   if (res.headersSent) {
     next(error);
     return;
   }
   if (error instanceof HttpError) {
+    // reason є у відмовах, які треба журналювати, зокрема в прихованих 404.
+    if (error.status === 401 || error.status === 403 || error.reason) {
+      await recordDenial(req, res, error.status, error.reason ?? error.message);
+    }
     res.status(error.status).json({ error: error.message });
     return;
   }
@@ -79,6 +60,8 @@ export function createApp() {
     res.set({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
     next();
   });
+  // До загального парсера: у статей власний, більший ліміт тіла.
+  app.use("/articles", articlesRouter());
   app.use(express.json({ limit: "10kb" }));
 
   // Створюються тут, щоб кожен застосунок у тестах мав власні лічильники.
@@ -132,11 +115,11 @@ export function createApp() {
     res.status(204).end();
   });
 
-  app.get("/auth/me", requireAuth, (_req, res) => {
+  app.get("/auth/me", authenticate, (_req, res) => {
     res.json(toPublicUser(currentUser(res)));
   });
 
-  app.put("/auth/profile", requireAuth, async (req, res) => {
+  app.put("/auth/profile", authenticate, async (req, res) => {
     const { bio, avatarUrl } = parseProfile(req.body);
     const { rows } = await pool.query<UserRow>(
       `UPDATE users SET bio = $1, avatar_url = $2 WHERE id = $3 RETURNING ${USER_COLUMNS}`,
@@ -147,23 +130,21 @@ export function createApp() {
     res.json(toPublicUser(user));
   });
 
-  app.post("/auth/change-password", requireAuth, changePasswordLimiter, async (req, res) => {
+  app.post("/auth/change-password", authenticate, changePasswordLimiter, async (req, res) => {
     const { oldPassword, newPassword } = parseChangePassword(req.body);
     const changed = await changePassword(currentUser(res), oldPassword, newPassword);
     if (!changed) throw new HttpError(400, "Неправильний поточний пароль");
     res.status(204).end();
   });
 
-  app.use("/admin", requireAuth, requireAdmin);
-
-  app.get("/admin/users", async (_req, res) => {
+  app.get("/admin/users", authenticate, authorize("user:manage"), async (_req, res) => {
     const { rows } = await pool.query<UserRow>(
       `SELECT ${USER_COLUMNS} FROM users ORDER BY created_at, id`,
     );
     res.json(rows.map(toPublicUser));
   });
 
-  app.patch("/admin/users/:id/role", async (req, res) => {
+  app.patch("/admin/users/:id/role", authenticate, authorize("user:manage"), async (req, res) => {
     const id = parseUserId(req.params.id);
     const role = parseRole(req.body);
     if (id === currentUser(res).id) throw new HttpError(403, "Не можна змінювати власну роль");
@@ -174,6 +155,10 @@ export function createApp() {
     const user = rows[0];
     if (!user) throw new HttpError(404, "Користувача не знайдено");
     res.json(toPublicUser(user));
+  });
+
+  app.get("/admin/audit", authenticate, authorize("audit:read"), async (_req, res) => {
+    res.json(await listAudit());
   });
 
   app.use((_req, res) => {

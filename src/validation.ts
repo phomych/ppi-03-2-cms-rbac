@@ -1,16 +1,20 @@
-export const ROLES = ["author", "reader", "admin"] as const;
+export const ROLES = ["admin", "editor", "author", "reader"] as const;
 export type Role = (typeof ROLES)[number];
 
 export class HttpError extends Error {
   status: number;
+  // Причина для журналу. Не повинна містити даних із запиту.
+  reason: string | undefined;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, reason?: string) {
     super(message);
     this.status = status;
+    this.reason = reason;
   }
 }
 
 const EMAIL_PATTERN = /^[a-z0-9._%+'-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BCRYPT_MAX_BYTES = 72;
 
 function invalid(message: string): never {
@@ -122,14 +126,38 @@ export function parseChangePassword(body: unknown) {
 export function parseRole(body: unknown): Role {
   const value = asObject(body).role;
   const role = ROLES.find((item) => item === value);
-  if (!role) invalid("Роль має бути author, reader або admin");
+  if (!role) invalid("Роль має бути admin, editor, author або reader");
   return role;
 }
 
-export function parseUserId(value: unknown): string {
-  const pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  if (typeof value !== "string" || !pattern.test(value)) {
-    throw new HttpError(404, "Користувача не знайдено");
+function requireText(value: unknown, field: string, maxLength: number): string {
+  const text = requireString(value, field);
+  if (text.trim() === "" || [...text].length > maxLength) {
+    invalid(`Поле ${field} не може бути порожнім чи довшим за ${maxLength} символів`);
+  }
+  return text;
+}
+
+// Повертає лише title і content: службові поля з тіла відкидаються.
+export function parseArticle(body: unknown) {
+  const data = asObject(body);
+  return {
+    title: requireText(data.title, "title", 200),
+    content: requireText(data.content, "content", 50_000),
+  };
+}
+
+function parseId(value: unknown, notFoundMessage: string): string {
+  if (typeof value !== "string" || !UUID_PATTERN.test(value)) {
+    throw new HttpError(404, notFoundMessage);
   }
   return value.toLowerCase();
+}
+
+export function parseUserId(value: unknown): string {
+  return parseId(value, "Користувача не знайдено");
+}
+
+export function parseArticleId(value: unknown): string {
+  return parseId(value, "Статтю не знайдено");
 }
