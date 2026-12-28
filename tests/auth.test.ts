@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import jwt from 'jsonwebtoken';
 import { createApp } from '../src/app.ts';
 import { pool } from '../src/db.ts';
+import { databaseIdle } from './helpers.ts';
 
 const PASSWORD = 'Passw0rd';
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
@@ -46,6 +47,7 @@ beforeAll(() => {
 });
 // Новий застосунок для кожного тесту: лічильник спроб входу починається з нуля
 beforeEach(async () => {
+  await databaseIdle();
   await pool.query('TRUNCATE users CASCADE');
   server?.close();
   server = createApp().listen(0);

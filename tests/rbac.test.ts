@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import jwt from 'jsonwebtoken';
 import { createApp } from '../src/app.ts';
 import { pool } from '../src/db.ts';
+import { databaseIdle } from './helpers.ts';
 
 const ROLES = ['admin', 'editor', 'author', 'reader'] as const;
 type Role = (typeof ROLES)[number];
@@ -44,15 +45,9 @@ async function addArticle(authorId: string, status: Status): Promise<string> {
 const findArticle = async (id: string) =>
   (await pool.query('SELECT * FROM articles WHERE id = $1', [id])).rows[0];
 
-// Запис у журнал робиться вже після відповіді, тому на нього треба трохи зачекати
-async function audit(count: number) {
-  for (let i = 0; i < 100; i++) {
-    const { rows } = await pool.query('SELECT user_id, method, path, status FROM audit_log ORDER BY id');
-    if (count > 0 && rows.length >= count) return rows;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    if (count === 0 && i === 10) return rows;
-  }
-  throw new Error(`У журналі немає ${count} записів`);
+async function audit() {
+  await databaseIdle();
+  return (await pool.query('SELECT user_id, method, path, status FROM audit_log ORDER BY id')).rows;
 }
 
 beforeAll(() => {
@@ -61,6 +56,7 @@ beforeAll(() => {
   }
 });
 beforeEach(async () => {
+  await databaseIdle();
   await pool.query('TRUNCATE users, articles, audit_log CASCADE');
   for (const name of [...ROLES, 'other'] as const) {
     const { rows } = await pool.query(
@@ -74,6 +70,7 @@ beforeEach(async () => {
   await new Promise((resolve) => server.once('listening', resolve));
 });
 afterAll(async () => {
+  await databaseIdle();
   server.close();
   await pool.end();
 });
@@ -251,15 +248,15 @@ describe('журнал', () => {
   it('записує 401, 403 і спробу відкрити приховану статтю', async () => {
     const id = await addArticle(users.other, 'draft');
     await request('GET', '/articles?token=secret', 'Bearer secret');
+    await databaseIdle();
     await as('reader', 'POST', '/articles', TEXT);
+    await databaseIdle();
     await as('author', 'GET', `/articles/${id}`);
-    const entries = await audit(3);
-    expect(entries).toHaveLength(3);
-    expect(entries).toEqual(expect.arrayContaining([
+    expect(await audit()).toEqual([
       { user_id: null, method: 'GET', path: '/articles', status: 401 },
       { user_id: users.reader, method: 'POST', path: '/articles', status: 403 },
       { user_id: users.author, method: 'GET', path: `/articles/${id}`, status: 404 },
-    ]));
+    ]);
     const { rows } = await pool.query('SELECT * FROM audit_log');
     expect(JSON.stringify(rows)).not.toContain('secret');
   });
@@ -268,14 +265,14 @@ describe('журнал', () => {
     await as('author', 'POST', '/articles', TEXT);
     await as('author', 'POST', '/articles', {});
     await as('author', 'GET', `/articles/${NOBODY}`);
-    expect(await audit(0)).toEqual([]);
+    expect(await audit()).toEqual([]);
   });
 
   it('адміністратор бачить нові записи першими', async () => {
     await as('reader', 'POST', '/articles', TEXT);
-    await audit(1);
+    await databaseIdle();
     await as('editor', 'GET', '/admin/users');
-    await audit(2);
+    await databaseIdle();
     const { body } = await as('admin', 'GET', '/admin/audit');
     expect(body.map((entry: any) => entry.path)).toEqual(['/admin/users', '/articles']);
     expect(Object.keys(body[0]).sort()).toEqual(
@@ -286,7 +283,7 @@ describe('журнал', () => {
   it('записує, хто й кому змінив роль', async () => {
     const path = `/admin/users/${users.reader}/role`;
     await as('admin', 'PATCH', path, { role: 'author' });
-    expect(await audit(1)).toEqual([{ user_id: users.admin, method: 'PATCH', path, status: 200 }]);
+    expect(await audit()).toEqual([{ user_id: users.admin, method: 'PATCH', path, status: 200 }]);
     const { rows } = await pool.query('SELECT reason FROM audit_log');
     expect(rows[0].reason).toBe('Роль змінено: reader → author');
   });
@@ -294,7 +291,7 @@ describe('журнал', () => {
   it('записує підбір старого пароля й перевищення ліміту', async () => {
     const data = { oldPassword: 'Wrong0000', newPassword: 'NewPassw0rd' };
     for (let i = 0; i < 6; i++) await as('reader', 'POST', '/auth/change-password', data);
-    const statuses = (await audit(6)).map((entry) => entry.status).sort();
+    const statuses = (await audit()).map((entry) => entry.status).sort();
     expect(statuses).toEqual([400, 400, 400, 400, 400, 429]);
   });
 
@@ -311,7 +308,7 @@ describe('журнал', () => {
     await pool.query('ALTER TABLE audit_log RENAME TO audit_log_off');
     try {
       expect((await as('reader', 'POST', '/articles', TEXT)).status).toBe(403);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await databaseIdle();
       expect(errors).toHaveBeenCalled();
     } finally {
       await pool.query('ALTER TABLE audit_log_off RENAME TO audit_log');
