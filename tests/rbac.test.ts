@@ -44,8 +44,16 @@ async function addArticle(authorId: string, status: Status): Promise<string> {
 const findArticle = async (id: string) =>
   (await pool.query('SELECT * FROM articles WHERE id = $1', [id])).rows[0];
 
-const audit = async () =>
-  (await pool.query('SELECT user_id, method, path, status FROM audit_log ORDER BY id')).rows;
+// Запис у журнал робиться вже після відповіді, тому на нього треба трохи зачекати
+async function audit(count: number) {
+  for (let i = 0; i < 100; i++) {
+    const { rows } = await pool.query('SELECT user_id, method, path, status FROM audit_log ORDER BY id');
+    if (count > 0 && rows.length >= count) return rows;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    if (count === 0 && i === 10) return rows;
+  }
+  throw new Error(`У журналі немає ${count} записів`);
+}
 
 beforeAll(() => {
   if (!process.env.DATABASE_URL?.endsWith('_test')) {
@@ -196,8 +204,8 @@ describe('спроби обійти дозволи', () => {
     expect((await as('editor', 'GET', `/articles/${id}`)).status).toBe(404);
   });
 
-  it('під час реєстрації не можна стати editor', async () => {
-    const data = { email: 'new@example.com', password: 'Passw0rd', role: 'editor' };
+  it.each(['author', 'editor', 'admin'])('під час реєстрації не можна стати %s', async (role) => {
+    const data = { email: 'new@example.com', password: 'Passw0rd', role };
     expect((await request('POST', '/auth/register', undefined, data)).status).toBe(400);
   });
 
@@ -207,6 +215,24 @@ describe('спроби обійти дозволи', () => {
       const hidden = await as('author', method!, `/articles/${id}${suffix}`, TEXT);
       expect(hidden).toEqual(await as('author', method!, `/articles/${NOBODY}${suffix}`, TEXT));
     }
+  });
+
+  it('два адміністратори не можуть одночасно забрати роль один в одного', async () => {
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [users.other]);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN; SELECT 1 FROM users WHERE role = 'admin' FOR UPDATE");
+      const demote = (from: 'admin' | 'other', to: 'admin' | 'other') =>
+        as(from, 'PATCH', `/admin/users/${users[to]}/role`, { role: 'reader' });
+      const both = Promise.all([demote('admin', 'other'), demote('other', 'admin')]);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await client.query('COMMIT');
+      expect((await both).map((response) => response.status).sort()).toEqual([200, 403]);
+    } finally {
+      client.release();
+    }
+    const { rows } = await pool.query("SELECT id FROM users WHERE role = 'admin'");
+    expect(rows).toHaveLength(1);
   });
 
   it('автор не видаляє статтю, яку саме публікує редактор', async () => {
@@ -227,11 +253,13 @@ describe('журнал', () => {
     await request('GET', '/articles?token=secret', 'Bearer secret');
     await as('reader', 'POST', '/articles', TEXT);
     await as('author', 'GET', `/articles/${id}`);
-    expect(await audit()).toEqual([
+    const entries = await audit(3);
+    expect(entries).toHaveLength(3);
+    expect(entries).toEqual(expect.arrayContaining([
       { user_id: null, method: 'GET', path: '/articles', status: 401 },
       { user_id: users.reader, method: 'POST', path: '/articles', status: 403 },
       { user_id: users.author, method: 'GET', path: `/articles/${id}`, status: 404 },
-    ]);
+    ]));
     const { rows } = await pool.query('SELECT * FROM audit_log');
     expect(JSON.stringify(rows)).not.toContain('secret');
   });
@@ -240,12 +268,14 @@ describe('журнал', () => {
     await as('author', 'POST', '/articles', TEXT);
     await as('author', 'POST', '/articles', {});
     await as('author', 'GET', `/articles/${NOBODY}`);
-    expect(await audit()).toEqual([]);
+    expect(await audit(0)).toEqual([]);
   });
 
   it('адміністратор бачить нові записи першими', async () => {
     await as('reader', 'POST', '/articles', TEXT);
+    await audit(1);
     await as('editor', 'GET', '/admin/users');
+    await audit(2);
     const { body } = await as('admin', 'GET', '/admin/audit');
     expect(body.map((entry: any) => entry.path)).toEqual(['/admin/users', '/articles']);
     expect(Object.keys(body[0]).sort()).toEqual(
@@ -253,11 +283,35 @@ describe('журнал', () => {
     );
   });
 
+  it('записує, хто й кому змінив роль', async () => {
+    const path = `/admin/users/${users.reader}/role`;
+    await as('admin', 'PATCH', path, { role: 'author' });
+    expect(await audit(1)).toEqual([{ user_id: users.admin, method: 'PATCH', path, status: 200 }]);
+    const { rows } = await pool.query('SELECT reason FROM audit_log');
+    expect(rows[0].reason).toBe('Роль змінено: reader → author');
+  });
+
+  it('записує підбір старого пароля й перевищення ліміту', async () => {
+    const data = { oldPassword: 'Wrong0000', newPassword: 'NewPassw0rd' };
+    for (let i = 0; i < 6; i++) await as('reader', 'POST', '/auth/change-password', data);
+    const statuses = (await audit(6)).map((entry) => entry.status).sort();
+    expect(statuses).toEqual([400, 400, 400, 400, 400, 429]);
+  });
+
+  it('старі записи доступні на наступних сторінках', async () => {
+    await pool.query(`INSERT INTO audit_log (method, path, status, reason)
+      SELECT 'GET', '/' || n, 401, 'тест' FROM generate_series(1, 101) AS n`);
+    expect((await as('admin', 'GET', '/admin/audit')).body).toHaveLength(100);
+    const { body } = await as('admin', 'GET', '/admin/audit?page=2');
+    expect(body.map((entry: any) => entry.path)).toEqual(['/1']);
+  });
+
   it('збій журналу не змінює відповідь', async () => {
     const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
     await pool.query('ALTER TABLE audit_log RENAME TO audit_log_off');
     try {
       expect((await as('reader', 'POST', '/articles', TEXT)).status).toBe(403);
+      await new Promise((resolve) => setTimeout(resolve, 200));
       expect(errors).toHaveBeenCalled();
     } finally {
       await pool.query('ALTER TABLE audit_log_off RENAME TO audit_log');
@@ -275,6 +329,15 @@ describe('перевірка даних', () => {
     ['не об’єкт', []],
   ])('400: %s', async (_name, body) => {
     expect((await as('author', 'POST', '/articles', body)).status).toBe(400);
+  });
+
+  it('список статей віддається сторінками по 20', async () => {
+    for (let i = 0; i < 21; i++) await addArticle(users.author, 'published');
+    expect((await as('reader', 'GET', '/articles')).body).toHaveLength(20);
+    expect((await as('reader', 'GET', '/articles?page=2')).body).toHaveLength(1);
+    for (const page of ['0', '-1', 'abc', '1e3']) {
+      expect((await as('reader', 'GET', `/articles?page=${page}`)).status).toBe(400);
+    }
   });
 
   it('404 для неправильного id', async () => {

@@ -9,11 +9,6 @@ CREATE TABLE IF NOT EXISTS users (
   created_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- Для вже наявної таблиці: CREATE TABLE IF NOT EXISTS не оновлює обмеження.
-ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
-ALTER TABLE users ADD CONSTRAINT users_role_check
-  CHECK (role IN ('admin', 'editor', 'author', 'reader'));
-
 CREATE TABLE IF NOT EXISTS refresh_tokens (
   token_hash text        PRIMARY KEY,
   user_id    uuid        NOT NULL REFERENCES users (id) ON DELETE CASCADE,

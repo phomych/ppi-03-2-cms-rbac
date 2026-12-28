@@ -87,12 +87,10 @@ function parseAvatarUrl(value: unknown): string | null {
 
 export function parseRegister(body: unknown) {
   const data = asObject(body);
-  const role = data.role === undefined ? "reader" : data.role;
-  if (role !== "author" && role !== "reader") invalid("Роль має бути author або reader");
+  if (data.role !== undefined && data.role !== "reader") invalid("Роль призначає адміністратор");
   return {
     email: parseEmail(data.email),
     password: parseNewPassword(data.password),
-    role,
     bio: parseBio(data.bio),
     avatarUrl: parseAvatarUrl(data.avatarUrl),
   };
@@ -145,6 +143,14 @@ export function parseArticle(body: unknown) {
     title: requireText(data.title, "title", 200),
     content: requireText(data.content, "content", 50_000),
   };
+}
+
+export function parsePage(value: unknown): number {
+  if (value === undefined) return 1;
+  if (typeof value !== "string" || !/^[1-9]\d{0,5}$/.test(value)) {
+    invalid("Параметр page має бути додатним числом");
+  }
+  return Number(value);
 }
 
 function parseId(value: unknown, notFoundMessage: string): string {

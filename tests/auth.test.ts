@@ -64,11 +64,6 @@ describe('реєстрація', () => {
     assert.deepEqual([body.email, body.role], ['reader@example.com', 'reader']);
   });
 
-  it('дозволяє роль author, але не admin', async () => {
-    assert.equal((await register('a@example.com', { role: 'author' })).body.role, 'author');
-    assert.equal((await register('b@example.com', { role: 'admin' })).status, 400);
-  });
-
   it('409, якщо email зайнятий, навіть в іншому регістрі', async () => {
     await register('a@example.com');
     assert.equal((await register('A@EXAMPLE.COM')).status, 409);
@@ -225,12 +220,12 @@ it('відповіді не кешуються', async () => {
 describe('адміністратор', () => {
   it('бачить користувачів, інші ролі отримують 403', async () => {
     const admin = await signInAdmin();
-    const author = await signIn('a@example.com', { role: 'author' });
+    const reader = await signIn('a@example.com');
     const { status, body } = await api('GET', '/admin/users', undefined, admin.accessToken);
     assert.equal(status, 200);
     assert.deepEqual(body.map((user: any) => user.email), ['admin@example.com', 'a@example.com']);
     assert.ok(!JSON.stringify(body).includes('$2b$'));
-    assert.equal((await api('GET', '/admin/users', undefined, author.accessToken)).status, 403);
+    assert.equal((await api('GET', '/admin/users', undefined, reader.accessToken)).status, 403);
     assert.equal((await api('GET', '/admin/users')).status, 401);
   });
 

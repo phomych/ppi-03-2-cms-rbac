@@ -12,8 +12,10 @@ import {
   scopeFlags,
 } from "./rbac.ts";
 import type { Permission } from "./rbac.ts";
-import { HttpError, parseArticle, parseArticleId } from "./validation.ts";
+import { HttpError, parseArticle, parseArticleId, parsePage } from "./validation.ts";
 import type { Role } from "./validation.ts";
+
+const PAGE_SIZE = 20;
 
 // Блокує рядок користувача до COMMIT, щоб роль не змінилася під час операції.
 async function lockRole(client: PoolClient, userId: string): Promise<Role> {
@@ -48,16 +50,18 @@ export function articlesRouter() {
   // Статті більші за решту запитів. Тіло читається лише після перевірки прав.
   const articleBody = express.json({ limit: "400kb" });
 
-  router.get("/", authenticate, authorize("article:read"), async (_req, res) => {
+  router.get("/", authenticate, authorize("article:read"), async (req, res) => {
     const user = currentUser(res);
+    const offset = (parsePage(req.query.page) - 1) * PAGE_SIZE;
     const { rows } = await pool.query<ArticleRow>(
       `SELECT ${ARTICLE_COLUMNS} FROM articles
        WHERE $1::boolean
           OR ($2::boolean AND status = 'published')
           OR ($3::boolean AND author_id = $5)
           OR ($4::boolean AND author_id = $5 AND status = 'draft')
-       ORDER BY created_at DESC, id DESC`,
-      [...scopeFlags(user.role, "article:read"), user.id],
+       ORDER BY created_at DESC, id DESC
+       LIMIT $6 OFFSET $7`,
+      [...scopeFlags(user.role, "article:read"), user.id, PAGE_SIZE, offset],
     );
     res.json(rows);
   });
